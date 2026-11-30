@@ -1,9 +1,10 @@
-// Datex renderer. Developed by Datix AI (datixai.com).
+// Datex renderer. Developed by Datix AI (datixai.com) and XactGen AI (xactgenai.com).
 import * as pdfjsLib from '../node_modules/pdfjs-dist/build/pdf.mjs';
 import { LATEX_COMMANDS, ENVIRONMENTS, SYMBOLS, AI_ACTIONS } from './data.js';
 import * as live from './live.js';
-import { BUILD_SYS, EDITABLE, parseEdits, applyOps, progress, wholeDocument, minimalEdit, buildContext, contextTokens } from './aibuild.js';
+import { BUILD_SYS, EDITABLE, parseSearches, papersMessage, parseEdits, applyOps, progress, wholeDocument, minimalEdit, buildContext, contextTokens } from './aibuild.js';
 import { starfield } from './stars.js';
+import { documentMarks } from './visual.js';
 const splashStart = performance.now();
 const stopSplashStars = starfield(document.querySelector('#splash .sky'), { density: 0.00028 });
 
@@ -228,6 +229,11 @@ const FMT = [
 ];
 function buildFmtBar() {
   const bar = document.createElement('div'); bar.className = 'fmtbar';
+  // Code shows the LaTeX source as typed; Visual shows the same text the way it reads.
+  const seg = document.createElement('div'); seg.className = 'seg mode'; seg.id = 'modeSeg';
+  seg.innerHTML = '<button data-m="code" title="Code editor: the LaTeX source as typed (Ctrl+Shift+V)">Code</button><button data-m="visual" title="Visual editor: headings, bold, lists and citations shown as they read. The line you are on shows its code. (Ctrl+Shift+V)">Visual</button>';
+  seg.onclick = e => { if (e.target.dataset.m) setEditorMode(e.target.dataset.m); };
+  bar.appendChild(seg);
   for (const [label, title, fn] of FMT) {
     if (label === '|') { const s = document.createElement('span'); s.className = 'sep'; bar.appendChild(s); continue; }
     const b = document.createElement('button'); b.className = 'fmt'; b.textContent = label; b.title = title; b.onclick = fn; bar.appendChild(b);
@@ -632,6 +638,7 @@ async function loadPdf(file) {
   const doc = await pdfjsLib.getDocument({ data: bytes }).promise;
   if (S.pdf) S.pdf.destroy();
   S.pdf = doc; S.pdfPath = file;
+  api('pdf:windowRefresh', file).catch(() => {}); // the separate PDF window, when it is open
   await renderPdf();
 }
 async function renderPdf() {
@@ -845,16 +852,18 @@ async function refreshRefs() { try { S.bib = await api('refs:project', S.root); 
 function refsPanel(el) {
   el.innerHTML = `<div class="row"><input id="rfQ" placeholder="Search by author, title, year, keyword..."></div>
     <div class="row"><input id="rfDoi" placeholder="Add by DOI, for example 10.1038/nature14539"><button class="btn primary" id="rfAdd">Add</button></div>
+    <div class="row"><input id="rfAx" placeholder="Find papers on arXiv, for example: solar water pumping"><button class="btn" id="rfAxGo">Search</button></div>
     <div class="row"><button class="btn" id="rfZot">Import from Zotero</button><button class="btn ghost" id="rfNew">New .bib file</button></div>
     <div id="rfList"></div>`;
   let source = 'project', zot = [];
   const list = () => {
     const q = el.querySelector('#rfQ').value.toLowerCase().split(/\s+/).filter(Boolean);
-    const all = source === 'zotero' ? zot : S.bib;
+    const all = source === 'project' ? S.bib : zot;
+    const ext = source !== 'project';
     const res = all.filter(b => { const h = [b.key, b.fields.title, b.fields.author, b.fields.year, b.fields.journal, b.fields.booktitle, b.fields.keywords].join(' ').toLowerCase(); return q.every(w => h.includes(w)); }).slice(0, 200);
-    el.querySelector('#rfList').innerHTML = `<div class="muted small">${source === 'zotero' ? 'Zotero library' : 'This project'}: ${res.length} of ${all.length}${source === 'zotero' ? ' · <a href="#" id="rfBack">back to project</a>' : ''}</div>` +
-      res.map((b, i) => `<div class="card"><div class="mono">${esc(b.key)}</div><div>${esc(b.fields.title || '(no title)')}</div><div class="muted small">${esc((b.fields.author || '').slice(0, 120))} ${b.fields.year ? '· ' + esc(b.fields.year) : ''}</div>
-        <div class="row" style="margin-top:6px">${source === 'zotero' ? `<button class="btn sm primary" data-imp="${i}">Add to project</button>` : `<button class="btn sm primary" data-cite="${esc(b.key)}">Insert \\cite</button><button class="btn sm ghost" data-goto="${esc(b.file)}" data-key="${esc(b.key)}">Open</button>`}</div></div>`).join('');
+    el.querySelector('#rfList').innerHTML = `<div class="muted small">${source === 'zotero' ? 'Zotero library' : source === 'arxiv' ? 'arXiv results' : 'This project'}: ${res.length} of ${all.length}${ext ? ' · <a href="#" id="rfBack">back to project</a>' : ''}</div>` +
+      res.map((b, i) => `<div class="card"><div class="mono">${esc(b.key)}</div><div>${esc(b.fields.title || '(no title)')}</div><div class="muted small">${esc((b.fields.author || '').slice(0, 120))} ${b.fields.year ? '· ' + esc(b.fields.year) : ''}</div>${b.summary ? `<div class="muted small" style="margin-top:4px">${esc(b.summary.slice(0, 260))}${b.summary.length > 260 ? '...' : ''}</div>` : ''}
+        <div class="row" style="margin-top:6px">${ext ? `<button class="btn sm primary" data-imp="${i}">Add to project</button>${b.url ? `<button class="btn sm ghost" data-link="${esc(b.url)}">Open on arXiv</button>` : ''}` : `<button class="btn sm primary" data-cite="${esc(b.key)}">Insert \\cite</button><button class="btn sm ghost" data-goto="${esc(b.file)}" data-key="${esc(b.key)}">Open</button>`}</div></div>`).join('');
     el.querySelector('#rfList').dataset.res = '';
     list.res = res;
   };
@@ -873,6 +882,18 @@ function refsPanel(el) {
     try { const raw = await api('refs:doi', doi); await appendBib(raw); el.querySelector('#rfDoi').value = ''; toast('Reference added'); source = 'project'; list(); }
     catch (e) { toast(e.message, true); }
   };
+  // arXiv search: only the words typed here are sent to arxiv.org.
+  const axGo = async () => {
+    const q = el.querySelector('#rfAx').value.trim(); if (!q) return;
+    const b = el.querySelector('#rfAxGo'); b.disabled = true; b.textContent = 'Searching...';
+    try {
+      zot = (await api('refs:arxiv', q, S.bib.map(x => x.key))).map(p => ({ key: p.key, raw: p.bibtex, url: p.url, summary: p.summary, fields: { title: p.title, author: p.authors.join(', '), year: p.year } }));
+      source = 'arxiv'; el.querySelector('#rfQ').value = ''; list();
+    } catch (e) { toast(e.message, true); }
+    b.disabled = false; b.textContent = 'Search';
+  };
+  el.querySelector('#rfAxGo').onclick = axGo;
+  el.querySelector('#rfAx').onkeydown = e => { if (e.key === 'Enter') axGo(); };
   el.querySelector('#rfZot').onclick = async () => { try { zot = await api('refs:zotero'); source = 'zotero'; list(); } catch (e) { toast(e.message, true); } };
   el.querySelector('#rfNew').onclick = async () => { const n = await promptModal('New bibliography', 'File name', 'references.bib'); if (n) { await api('fs:write', S.root, n.endsWith('.bib') ? n : n + '.bib', ''); refreshTree(); } };
   el.querySelector('#rfList').onclick = async e => {
@@ -891,12 +912,22 @@ function refsPanel(el) {
 // AI assistant using local models through Ollama.
 // Two modes. Build: the AI reads the whole project and changes the files itself (you can review
 // or undo every change). Ask: a plain chat that only answers; you insert what you want.
-const SYS = 'You are Datex AI, a LaTeX expert built into the Datex editor by Datix AI. Be concise and accurate. When you give LaTeX, put it in one ```latex code block. Never invent citations or references.';
+const SYS = 'You are Datex AI, a LaTeX expert built into the Datex editor by Datix AI and XactGen AI. Be concise and accurate. When you give LaTeX, put it in one ```latex code block. Never invent citations or references.';
 let aiHistory = [], buildHistory = [], aiBusy = false;
 // The conversation stays when the panel is closed or another panel is opened.
 const aiLogEl = document.createElement('div'); aiLogEl.id = 'aiLog'; aiLogEl.className = 'ai-log';
 const aiMode = () => settings.aiMode === 'ask' ? 'ask' : 'build';
-function resetAi() { aiHistory = []; buildHistory = []; aiLogEl.innerHTML = ''; }
+function resetAi() { aiHistory = []; buildHistory = []; aiImages.length = 0; aiLogEl.innerHTML = ''; }
+// Pictures waiting to go with the next message (a photo of a whiteboard, a screenshot of a table).
+const aiImages = [];
+// Read a picture, shrink it so its long side is at most 1568 px, and keep it as JPEG.
+async function readPicture(file) {
+  let bmp; try { bmp = await createImageBitmap(file); } catch { throw new Error('Could not read ' + (file.name || 'the picture') + '. Use a PNG or JPEG file.'); }
+  const k = Math.min(1, 1568 / Math.max(bmp.width, bmp.height));
+  const cv = document.createElement('canvas'); cv.width = Math.max(1, Math.round(bmp.width * k)); cv.height = Math.max(1, Math.round(bmp.height * k));
+  const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height); g.drawImage(bmp, 0, 0, cv.width, cv.height);
+  return { mime: 'image/jpeg', data: cv.toDataURL('image/jpeg', 0.9).split(',')[1], name: file.name || 'picture' };
+}
 function aiSay(cls, text) { const d = document.createElement('div'); d.className = cls; d.textContent = text; aiLogEl.appendChild(d); d.scrollIntoView({ block: 'end' }); return d; }
 
 async function aiPanel(el) {
@@ -908,8 +939,10 @@ async function aiPanel(el) {
     <div class="row"><select id="aiModel">${models.map(m => `<option${m === picked ? ' selected' : ''}>${esc(m)}</option>`).join('') || `<option value="">${cloud ? 'No API key set' : 'Local AI is not running'}</option>`}</select>${cloud ? '<button class="btn sm ghost" id="aiKey" title="Change or remove the Claude API key">API key</button>' : ''}</div>
     <div class="chips">${AI_ACTIONS.map((a, i) => `<span class="chip" data-a="${i}" title="${esc(a.hint)}">${esc(a.label)}</span>`).join('')}</div>
     <div id="aiLogHost"></div>
+    <div id="aiPics" class="ai-pics"></div>
     <textarea id="aiIn" rows="3"></textarea>
-    <div class="row"><button class="btn ai" id="aiSend">Send</button><button class="btn ghost" id="aiStop">Stop</button><button class="btn ghost" id="aiClear">New chat</button></div>
+    <div class="row"><button class="btn ai" id="aiSend">Send</button><button class="btn ghost" id="aiStop">Stop</button><button class="btn ghost" id="aiPic" title="Attach a photo or screenshot of an equation, table, diagram or notes and the AI turns it into LaTeX. You can also paste a picture into the box.">+ Picture</button><button class="btn ghost" id="aiClear">New chat</button></div>
+    <input type="file" id="aiPicFile" accept="image/*" multiple class="hidden">
     <p class="muted small">${cloud ? '<b>Cloud model.</b> Each request sends the text of this project\'s files (.tex, .bib and similar) to Anthropic over the internet, and is charged to your API key. Switch to Local to keep everything on this PC.' : 'Runs on this computer with local models. Your document never leaves your PC.'}</p>`;
   el.querySelector('#aiLogHost').replaceWith(aiLogEl);
   aiLogEl.querySelector('.ai-setup')?.remove();
@@ -935,11 +968,24 @@ async function aiPanel(el) {
   el.querySelector('#aiModeSeg').onclick = async e => { const m = e.target.dataset.m; if (!m) return; settings = await api('settings:set', { aiMode: m }); showMode(); };
   el.querySelector('#aiModel').onchange = e => api('settings:set', { [cloud ? 'cloudModel' : 'aiModel']: e.target.value }).then(s => settings = s);
   el.querySelector('.chips').onclick = e => { const i = e.target.dataset.a; if (i !== undefined) runAction(AI_ACTIONS[i], el); };
-  el.querySelector('#aiSend').onclick = () => {
-    const v = el.querySelector('#aiIn').value.trim(); if (!v) return;
+  const drawPics = () => {
+    el.querySelector('#aiPics').innerHTML = aiImages.map((p, i) => `<span class="ai-pic"><img src="data:${p.mime};base64,${p.data}" alt=""><b data-rm="${i}" title="Remove">&times;</b></span>`).join('');
+  };
+  drawPics();
+  const addPics = async files => { for (const f of files) { if (aiImages.length >= 4) { toast('Four pictures at most'); break; } try { aiImages.push(await readPicture(f)); } catch (e) { toast(e.message, true); } } drawPics(); };
+  el.querySelector('#aiPics').onclick = e => { if (e.target.dataset.rm !== undefined) { aiImages.splice(+e.target.dataset.rm, 1); drawPics(); } };
+  el.querySelector('#aiPic').onclick = () => el.querySelector('#aiPicFile').click();
+  el.querySelector('#aiPicFile').onchange = async e => { await addPics([...e.target.files]); e.target.value = ''; };
+  el.querySelector('#aiIn').onpaste = e => { const pics = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith('image/')); if (pics.length) { e.preventDefault(); addPics(pics); } };
+  el.querySelector('#aiSend').onclick = async () => {
+    let v = el.querySelector('#aiIn').value.trim(); if (!v && !aiImages.length) return;
     if (aiBusy) return toast('The AI is still working on the last request');
+    if (aiImages.length && !await api('ai:vision', el.querySelector('#aiModel').value).catch(() => false))
+      return toast('This local model cannot read pictures. Choose a vision model in the list, or Claude (cloud).', true);
+    const pics = aiImages.splice(0); drawPics();
+    if (!v) v = aiMode() === 'build' ? 'Turn what the attached picture shows into LaTeX and add it at the cursor.' : 'Write what the attached picture shows as LaTeX.';
     el.querySelector('#aiIn').value = '';
-    aiMode() === 'build' ? buildAsk(v) : aiAsk(el, v, v);
+    aiMode() === 'build' ? buildAsk(v, null, 0, pics) : aiAsk(el, v, v, null, pics);
   };
   el.querySelector('#aiIn').onkeydown = e => { if (e.key === 'Enter' && e.ctrlKey) el.querySelector('#aiSend').click(); };
   el.querySelector('#aiStop').onclick = () => aiAsk.id && api('ai:stop', aiAsk.id);
@@ -1011,14 +1057,17 @@ function aiStream(messages, onText, opts) {
     api('ai:chat', id, messages, $('#aiModel')?.value || (isCloud() ? settings.cloudModel : settings.aiModel), opts).catch(e => { offC(); offD(); resolve({ text, error: e.message, stopped: false }); });
   });
 }
-async function aiAsk(el, prompt, shown, replaceRange) {
+const picNote = pics => pics && pics.length ? `  [${pics.length} picture${pics.length > 1 ? 's' : ''} attached]` : '';
+async function aiAsk(el, prompt, shown, replaceRange, pics) {
   if (aiBusy) return toast('The AI is still working on the last request');
   aiBusy = true;
-  aiSay('ai-msg user', shown.slice(0, 400));
+  aiSay('ai-msg user', shown.slice(0, 400) + picNote(pics));
   const out = aiSay('ai-msg', '...');
-  aiHistory.push({ role: 'user', content: prompt });
+  const mine = { role: 'user', content: prompt, ...(pics && pics.length ? { images: pics } : {}) };
+  aiHistory.push(mine);
   const r = await aiStream([{ role: 'system', content: SYS }, ...aiHistory.slice(-10)], (t, thinking) => { out.textContent = t || (thinking ? 'Thinking...' : '...'); out.scrollIntoView({ block: 'end' }); });
   aiBusy = false;
+  delete mine.images; // Pictures are sent once, not again with every later message.
   if (r.error) { out.textContent = r.error; return; }
   aiHistory.push({ role: 'assistant', content: r.text });
   if (r.text.trim()) codeButtons(out, r.text, replaceRange);
@@ -1035,7 +1084,7 @@ async function projectContext() {
     let text; try { text = f ? f.model.getValue() : await api('fs:read', S.root, p); } catch { continue; }
     if (text.length <= 600000) files.push({ path: p, text });
   }
-  return buildContext({ files, main: S.main, active: S.active, selection: selectionText(), issues: S.issues, budget: isCloud() ? 400000 : settings.aiContextChars || 60000 });
+  return buildContext({ files, main: S.main, active: S.active, selection: selectionText(), cursorLine: S.active && editor.getPosition() ? editor.getPosition().lineNumber : null, issues: S.issues, budget: isCloud() ? 400000 : settings.aiContextChars || 60000 });
 }
 const posAt = (text, off) => { const before = text.slice(0, off); const l = before.split('\n').length; return { l, c: off - before.lastIndexOf('\n') }; };
 let aiMarks = null;
@@ -1106,23 +1155,76 @@ async function compileAndWait() { while (S.compiling) await sleep(300); await co
 
 // One turn of the Build chat: send the project and the request, apply the edits that come back,
 // compile, and if the new text does not compile let the AI correct it (twice at most).
-async function buildAsk(prompt, shown, round = 0) {
+// Run the arXiv searches the AI asked for and show what was found. Only the search words leave
+// the PC, and the user is asked before the first search. Returns the text that goes back to the AI.
+async function literatureSearch(queries, out) {
+  if (!settings.aiArxiv) {
+    const ok = await confirmModal('Search arXiv for papers?', `The AI wants to look for papers on arXiv with these words: ${queries.map(q => '"' + q + '"').join(', ')}. Only the search words are sent to arxiv.org, not your document. Datex will not ask again.`, 'Search arXiv');
+    if (!ok) { out.textContent = 'Literature search was not allowed, so no new papers were looked up.'; return { keys: [], text: 'The user did not allow a literature search. Carry out the request without new citations: do not invent any, and say in your first sentence that no papers were looked up.' }; }
+    settings = await api('settings:set', { aiArxiv: true });
+  }
+  const papers = [], taken = S.bib.map(b => b.key), lines = [];
+  for (const q of queries) {
+    out.textContent = lines.concat('Searching arXiv: ' + q + '...').join('\n');
+    try {
+      // Six papers in all at most: enough to choose from, small enough for a local model to read.
+      const found = (await api('refs:arxiv', q, taken)).filter(p => !papers.some(x => x.id === p.id)).slice(0, Math.max(0, 6 - papers.length));
+      for (const p of found) { papers.push(p); taken.push(p.key); }
+      lines.push(`Searched arXiv: ${q} (${found.length} paper${found.length === 1 ? '' : 's'})`);
+    } catch (e) { lines.push(`Searched arXiv: ${q} (failed: ${e.message})`); }
+  }
+  out.textContent = lines.join('\n');
+  if (papers.length) {
+    const list = document.createElement('div'); list.className = 'ai-papers';
+    list.innerHTML = papers.map(p => `<a href="#" data-link="${esc(p.url)}" title="Open on arxiv.org">${esc(p.title)}</a><span class="muted small"> ${esc((p.authors[0] || '').split(' ').pop())}${p.authors.length > 1 ? ' et al.' : ''} ${esc(p.year)}</span>`).map(h => `<div>${h}</div>`).join('');
+    out.appendChild(list);
+  }
+  return { keys: papers.map(p => p.key), text: papersMessage(papers, allFiles().find(f => /\.bib$/i.test(f)) || null) };
+}
+const bibKeysIn = text => [...String(text || '').matchAll(/@(\w+)\s*\{\s*([^,\s]+)\s*,/g)].filter(m => !/^(comment|string|preamble)$/i.test(m[1])).map(m => m[2]);
+// References the AI added to .bib files that did not come from a search in this request.
+function unverifiedRefs(res, found) {
+  const out = [];
+  for (const f of res.files) {
+    if (!/\.bib$/i.test(f.path)) continue;
+    const had = new Set(bibKeysIn(f.before));
+    for (const k of bibKeysIn(f.after)) if (!had.has(k) && !found.includes(k) && !out.includes(k)) out.push(k);
+  }
+  return out;
+}
+async function buildAsk(prompt, shown, round = 0, pics) {
   if (!S.root) return toast('Open a project first');
   if (aiBusy) return toast('The AI is still working on the last request');
   if (S.panel !== 'ai' || $('#drawer').classList.contains('hidden')) openPanel('ai');
   aiBusy = true;
   let fix = 0;
-  aiSay('ai-msg user', (shown || prompt).slice(0, 600));
-  const out = aiSay('ai-msg', 'Reading the project...');
+  aiSay('ai-msg user', (shown || prompt).slice(0, 600) + picNote(pics));
+  let out = aiSay('ai-msg', 'Reading the project...');
   try {
     await saveAll();
-    const messages = [{ role: 'system', content: BUILD_SYS }, ...buildHistory.slice(-6), { role: 'user', content: (await projectContext()) + '\n\n===== Request =====\n' + prompt }];
-    const chars = messages.reduce((n, m) => n + m.content.length, 0);
-    const r = await aiStream(messages, (t, thinking) => {
-      const p = progress(t);
-      out.textContent = (p.prose || (thinking ? 'Thinking...' : '...')) + p.files.map(f => '\n✓ ' + f).join('') + (p.writing ? '\n✎ Writing ' + p.writing + '...' : '');
-      out.scrollIntoView({ block: 'end' });
-    }, { numCtx: contextTokens(chars), temperature: 0.2 });
+    const messages = [{ role: 'system', content: BUILD_SYS }, ...buildHistory.slice(-6), { role: 'user', content: (await projectContext()) + '\n\n===== Request =====\n' + prompt, ...(pics && pics.length ? { images: pics } : {}) }];
+    let r, searched = false, found = [];
+    for (;;) {
+      const chars = messages.reduce((n, m) => n + m.content.length, 0);
+      const box = out;
+      r = await aiStream(messages, (t, thinking) => {
+        const p = progress(t);
+        // A reply that only asks for a literature search is shown as that, not as raw lines.
+        const asking = !p.files.length && !p.writing && parseSearches(t).length;
+        box.textContent = asking ? 'Looking for papers...' : (p.prose || (thinking ? 'Thinking...' : '...')) + p.files.map(f => '\n✓ ' + f).join('') + (p.writing ? '\n✎ Writing ' + p.writing + '...' : '');
+        box.scrollIntoView({ block: 'end' });
+      }, { numCtx: contextTokens(chars), temperature: 0.2 });
+      if (r.error || r.stopped || searched) break;
+      const queries = parseSearches(r.text);
+      if (!queries.length) break;
+      // The AI asked for papers: search, hand it the results and let it continue. Edits written
+      // in the same reply are dropped, because they were made before it had seen any paper.
+      searched = true;
+      const results = await literatureSearch(queries, out);
+      found = results.keys;
+      messages.push({ role: 'assistant', content: queries.map(q => 'ARXIV: ' + q).join('\n') }, { role: 'user', content: results.text });
+      out = aiSay('ai-msg', 'Reading the papers...');
+    }
     if (r.error) { out.textContent = r.error; return; }
     let p = progress(r.text);
     if (r.stopped) { out.textContent = (p.prose ? p.prose + '\n\n' : '') + 'Stopped. Nothing was changed.'; return; }
@@ -1141,6 +1243,9 @@ async function buildAsk(prompt, shown, round = 0) {
     }
     out.textContent = p.prose || 'Done.';
     const res = await applyBuild(ops, shown || prompt);
+    if (res.files.some(f => /\.bib$/i.test(f.path))) await refreshRefs();
+    const loose = unverifiedRefs(res, found);
+    if (loose.length) aiSay('ai-note warn', `Check ${loose.length === 1 ? 'this reference' : 'these references'}: ${loose.join(', ')}. The AI wrote ${loose.length === 1 ? 'it' : 'them'} from memory, not from a search, so the details may be wrong or the paper may not exist.`);
     out.appendChild(changeCard(res)); out.scrollIntoView({ block: 'end' });
     if (!res.files.length) return;
     await compileAndWait();
@@ -1311,7 +1416,7 @@ async function settingsDialog() {
     settings = await api('settings:set', { userName: c.querySelector('#stName').value || 'Me', projectsDir: c.querySelector('#stDir').value, theme: c.querySelector('#stTheme').value,
       fontSize: +c.querySelector('#stFont').value || 14, engine: c.querySelector('#stEngine').value, compileTimeout: +c.querySelector('#stTime').value || 0,
       autoCompile: c.querySelector('#stAuto').checked, wordWrap: c.querySelector('#stWrap').checked, spellcheck: c.querySelector('#stSpell').checked, autoUpdate: c.querySelector('#stUpd').checked, spellLang: c.querySelector('#stLang').value, ollamaUrl: c.querySelector('#stOllama').value });
-    applyTheme(); editor.updateOptions({ fontSize: settings.fontSize, wordWrap: settings.wordWrap ? 'on' : 'off' });
+    applyTheme(); applyEditorMode();
     $('#autoChk').checked = settings.autoCompile; spellBad = {}; spellCheck(); closeModal(); toast('Settings saved');
     if (!S.root) renderProjects();
   };
@@ -1391,7 +1496,7 @@ async function aboutDialog() {
   const info = await api('app:info');
   const c = modal(`<div class="about"><img src="assets/datex-icon.png" class="app-logo xl" alt=""><h2 style="margin:10px 0 2px">Datex</h2><div class="muted">Version ${esc(info.version)}</div>
     <p>A complete LaTeX writing studio for Windows: editor, TeX engine, PDF viewer, version history, track changes, references and local AI in one app.</p>
-    <a href="#" class="credit-big" data-link="https://datixai.com" style="margin:14px auto 0"><img src="assets/datix-mark.png" alt=""><span>Developed by <b>Datix AI</b></span><span class="credit-url">datixai.com</span></a>
+    <div class="credit-big" style="margin:14px auto 0"><img src="assets/datix-mark.png" alt=""><span>Developed by <a href="#" data-link="https://datixai.com" title="Visit datixai.com"><b>Datix AI</b></a> &amp; <a href="#" data-link="https://xactgenai.com" title="Visit xactgenai.com"><b>XactGen AI</b></a></span></div><div class="muted small" style="margin-top:6px"><a href="#" data-link="https://datixai.com" title="Visit datixai.com">datixai.com</a> &nbsp;·&nbsp; <a href="#" data-link="https://xactgenai.com" title="Visit xactgenai.com">xactgenai.com</a></div>
     <div class="muted small" id="abUpd" style="margin-top:12px"></div>
     <div class="modal-actions" style="justify-content:center"><button class="btn" id="abChk">Check for updates</button><button class="btn primary" id="abOk">Close</button></div></div>`);
   c.querySelector('#abOk').onclick = closeModal;
@@ -1428,6 +1533,154 @@ $x^2 + y_1$               Inline math
   c.querySelector('#gdOk').onclick = closeModal;
 }
 
+// ---------------- Layout, focus mode, Help ----------------
+// A drop-down under a toolbar button. Items: { label, fn, on (tick mark), key (shortcut text) } or '-'.
+function menuAt(btn, items) {
+  document.querySelector('.ctx')?.remove();
+  const r = btn.getBoundingClientRect();
+  const m = document.createElement('div'); m.className = 'ctx';
+  for (const it of items) {
+    const d = document.createElement('div');
+    if (it === '-') { d.className = 'line'; m.appendChild(d); continue; }
+    d.textContent = it.label; if (it.on !== undefined) d.className = it.on ? 'on' : 'off';
+    if (it.key) { const s = document.createElement('small'); s.textContent = it.key; d.appendChild(s); }
+    d.onclick = () => { m.remove(); it.fn(); };
+    m.appendChild(d);
+  }
+  document.body.appendChild(m);
+  m.style.top = r.bottom + 4 + 'px'; m.style.left = Math.max(8, Math.min(r.left, innerWidth - m.offsetWidth - 8)) + 'px';
+  setTimeout(() => document.addEventListener('click', () => m.remove(), { once: true }), 0);
+}
+// Layout: 'split' (editor and PDF side by side), 'editor' (editor only) or 'pdf' (PDF only).
+function setLayout(mode, save = true) {
+  S.layout = mode;
+  const w = $('#workspace'); w.classList.toggle('lay-editor', mode === 'editor'); w.classList.toggle('lay-pdf', mode === 'pdf');
+  if (save) api('settings:set', { layout: mode }).then(s => settings = s);
+  if (mode !== 'editor' && S.pdf && S.zoom === 'fit') setTimeout(renderPdf, 80);
+  if (mode !== 'pdf') setTimeout(() => editor.focus(), 0);
+}
+// Focus mode: nothing on screen but the text. Ctrl+Shift+M or Esc leaves it.
+function focusMode(on = !document.body.classList.contains('focus')) {
+  if (on && !S.root) return;
+  document.body.classList.toggle('focus', on); $('#focusExit').classList.toggle('hidden', !on);
+  if (on) { closePanel(); editor.focus(); } else if (S.pdf && S.zoom === 'fit') setTimeout(renderPdf, 80);
+}
+async function pdfWindow() {
+  if (!S.pdfPath) return toast('Compile first');
+  try { await api('pdf:window', S.pdfPath); toast('The PDF is open in its own window. It updates after each compile.'); } catch (e) { toast(e.message, true); }
+}
+function layoutMenu() {
+  const L = S.layout || 'split';
+  menuAt($('#layoutBtn'), [
+    { label: 'Split view', on: L === 'split', fn: () => setLayout('split') },
+    { label: 'Editor only', on: L === 'editor', fn: () => setLayout('editor') },
+    { label: 'PDF only', on: L === 'pdf', fn: () => setLayout('pdf') },
+    { label: 'Open PDF in separate window', on: false, fn: pdfWindow },
+    '-',
+    { label: 'Focus mode', on: false, key: 'Ctrl Shift M', fn: () => focusMode(true) }
+  ]);
+}
+// Contact us: the two companies behind Datex.
+function contactDialog() {
+  const c = modal(`<h2>Contact us</h2><p>Datex is developed by Datix AI and XactGen AI. Reach either team through its website.</p>
+    <div class="row"><button class="btn" data-link="https://datixai.com">Datix AI &middot; datixai.com</button><button class="btn" data-link="https://xactgenai.com">XactGen AI &middot; xactgenai.com</button></div>
+    <div class="modal-actions"><button class="btn primary" id="ctOk">Close</button></div>`);
+  c.querySelector('#ctOk').onclick = closeModal;
+}
+function helpMenu() {
+  menuAt($('#helpBtn'), [
+    { label: 'Keyboard shortcuts', key: 'F1', fn: shortcutsDialog },
+    { label: 'Documentation', fn: guideDialog },
+    '-',
+    { label: 'Contact us', fn: contactDialog }
+  ]);
+}
+const SHORTCUTS = [
+  ['Document', [['Ctrl+Enter', 'Recompile'], ['Ctrl+S', 'Save and recompile'], ['Ctrl+Alt+J', 'Jump from the code to the PDF'], ['Double-click the PDF', 'Jump from the PDF to the code'], ['Ctrl+Shift+E', 'Export PDF'], ['Ctrl+Shift+W', 'Export Word document']]],
+  ['Editing', [['Ctrl+B', 'Bold'], ['Ctrl+I', 'Italic'], ['Ctrl+/', 'Comment or uncomment lines'], ['Ctrl+Z / Ctrl+Y', 'Undo / redo'], ['Ctrl+F', 'Find'], ['Ctrl+H', 'Find and replace'], ['Ctrl+Shift+F', 'Find in the whole project'], ['Ctrl+D', 'Select the next match of the selected word'], ['Alt+Up / Alt+Down', 'Move the line up or down'], ['Ctrl+Space', 'Show suggestions']]],
+  ['AI', [['Ctrl+K', 'Ask AI to build or change the document'], ['Ctrl+Shift+A', 'Open the AI assistant'], ['Ctrl+Enter (in the AI box)', 'Send']]],
+  ['View', [['Ctrl+Shift+V', 'Switch between Code and Visual editor'], ['Ctrl+Shift+M', 'Focus mode'], ['Esc', 'Leave focus mode, close a dialog'], ['Ctrl+Shift+L', 'Light or dark mode'], ['Ctrl+Mouse wheel on the PDF', 'Zoom the PDF'], ['F11', 'Full screen']]],
+  ['Panels and project', [['Ctrl+Shift+R', 'Track changes'], ['Ctrl+Shift+B', 'References'], ['Ctrl+Shift+N', 'New project'], ['Ctrl+Shift+O', 'Open a project folder'], ['Ctrl+Shift+D', 'Project dashboard'], ['Ctrl+,', 'Settings'], ['F1', 'This list']]]
+];
+function shortcutsDialog() {
+  const c = modal(`<h2>Keyboard shortcuts</h2><input id="kbQ" placeholder="Search shortcuts..." style="width:100%;margin-bottom:6px">
+    <div style="max-height:60vh;overflow:auto"><table class="keys">${SHORTCUTS.map(([g, rows]) => `<tbody><tr><th colspan="2">${esc(g)}</th></tr>${rows.map(([k, d]) => `<tr><td>${k.split(' / ').map(x => `<kbd>${esc(x)}</kbd>`).join(' ')}</td><td>${esc(d)}</td></tr>`).join('')}</tbody>`).join('')}</table></div>
+    <div class="modal-actions"><button class="btn primary" id="kbOk">Close</button></div>`);
+  c.style.width = '620px';
+  c.querySelector('#kbOk').onclick = closeModal;
+  const q = c.querySelector('#kbQ'); q.focus();
+  q.oninput = () => { const w = q.value.toLowerCase(); c.querySelectorAll('.keys tbody').forEach(tb => { let any = false; tb.querySelectorAll('tr').forEach((tr, i) => { if (!i) return; const hit = tr.textContent.toLowerCase().includes(w); tr.style.display = hit ? '' : 'none'; any = any || hit; }); tb.style.display = any ? '' : 'none'; }); };
+}
+
+// ---------------- Share dialog ----------------
+// Datex has no server: people edit together through a live session between PCs on the same
+// network, and anyone else gets a copy (PDF, Word or ZIP). This dialog puts both in one place.
+function shareDetails(st) {
+  const where = st.role === 'host' ? st.addresses.map(a => a + ':' + st.port).join(' or ') : st.addr;
+  return { where, text: `Datex live session for "${S.name}"\nAddress: ${where}\nCode: ${st.code || '(ask the host)'}` };
+}
+function shareDialog() {
+  const st = live.status();
+  const d = st ? shareDetails(st) : null;
+  const c = modal(`<h2>Share ${esc(S.name)}</h2>
+    <label>Enter emails separated by commas</label>
+    <div class="row"><input id="shEmails" placeholder="name@example.com, colleague@example.com"><button class="btn primary" id="shInvite">Invite</button></div>
+    <div class="share-state">${st ? `<b>Live sharing is on</b> &nbsp; <a href="#" id="shOff">${st.role === 'host' ? 'Turn off live sharing' : 'Leave the session'}</a>` : '<b>Live sharing is off</b> &nbsp; <a href="#" id="shOn">Turn on live sharing</a>'}</div>
+    ${st ? `<div class="share-box"><div class="muted small">People join in Datex with <b>Join Live Session</b> on the Dashboard, using:</div><div style="margin-top:6px">Address: <b class="mono">${esc(d.where || 'No network found')}</b></div>${st.code ? `<div>Code: <b class="mono" style="font-size:16px;letter-spacing:2px">${esc(st.code)}</b></div>` : ''}</div>` : ''}
+    <div class="sym-cat">Project access</div>
+    <div class="share-people">${st ? st.peers.map(p => `<div class="row"><span class="peer-dot c${p.color}">${esc(p.name.slice(0, 1).toUpperCase())}</span> ${esc(p.name)}${p.self ? ' <span class="muted">(you)</span>' : ''}</div>`).join('') : '<div class="row muted">&#128101; No one invited yet</div>'}</div>
+    <div class="row" style="margin-top:6px">&#128274; <b>Only people with the session code</b></div>
+    <p class="muted small">Live sharing works between PCs on the same network (office or home Wi-Fi); each person needs Datex. For anyone else, send a copy.</p>
+    <div class="modal-actions"><button class="btn ghost" id="shCopy"${st ? '' : ' disabled'}>Copy sharing details</button><button class="btn" id="shSend">Send a copy (PDF, Word, ZIP)</button><button class="btn primary" id="shClose">Close</button></div>`);
+  c.style.width = '600px';
+  const on = async () => { try { await live.host(); } catch (e) { toast(e.message, true); return null; } return live.status(); };
+  c.querySelector('#shClose').onclick = closeModal;
+  c.querySelector('#shSend').onclick = () => { closeModal(); if (S.panel !== 'share') openPanel('share'); };
+  c.querySelector('#shCopy').onclick = () => navigator.clipboard.writeText(d.text).then(() => toast('Sharing details copied'));
+  c.querySelector('#shOn')?.addEventListener('click', async e => { e.preventDefault(); if (await on()) shareDialog(); });
+  c.querySelector('#shOff')?.addEventListener('click', async e => { e.preventDefault(); await live.end(); shareDialog(); });
+  const invite = async () => {
+    const emails = c.querySelector('#shEmails').value.trim();
+    if (!emails) return toast('Enter at least one email address', true);
+    const now = live.status() || await on(); if (!now) return;
+    const info = shareDetails(now), me = settings.userName && settings.userName !== 'Me' ? settings.userName : 'A colleague';
+    const body = `${me} invited you to edit the project "${S.name}" together in Datex.\n\nHow to join:\n1. Open Datex on a PC on the same network.\n2. On the Dashboard, click "Join Live Session".\n3. Address: ${info.where}\n4. Code: ${now.code || '(ask the host)'}\n\nThe session stays open while ${me}'s Datex is running.`;
+    try { const n = await api('share:invite', emails, `Invitation to edit "${S.name}" in Datex`, body); toast(`Your email program opened with the invitation for ${n} ${n === 1 ? 'person' : 'people'}. Press Send there.`); shareDialog(); }
+    catch (e) { toast(e.message, true); }
+  };
+  c.querySelector('#shInvite').onclick = invite;
+  c.querySelector('#shEmails').onkeydown = e => { if (e.key === 'Enter') invite(); };
+}
+
+// ---------------- Code / Visual editor ----------------
+// Visual shows the same LaTeX text the way it reads: headings look like headings, bold is bold,
+// \item is a bullet, \cite is a small tag. Nothing in the file changes, and the line with the
+// cursor always shows its real code, so everything stays editable.
+let vzMarks = null, vzLine = 0;
+const isVisual = () => settings.editorMode === 'visual';
+function applyEditorMode() {
+  const v = isVisual(), size = settings.fontSize || 14;
+  editor.updateOptions(v
+    ? { fontFamily: 'Georgia, Cambria, "Times New Roman", serif', fontSize: size + 2, lineHeight: Math.round((size + 2) * 1.65), lineNumbers: 'off', minimap: { enabled: false }, wordWrap: 'on', wrappingStrategy: 'advanced', glyphMargin: false, folding: false, renderLineHighlight: 'none', padding: { top: 14 } }
+    : { fontFamily: 'Cascadia Code, Consolas, monospace', fontSize: size, lineHeight: 0, lineNumbers: 'on', minimap: { enabled: true, renderCharacters: false }, wordWrap: settings.wordWrap ? 'on' : 'off', wrappingStrategy: 'simple', glyphMargin: true, folding: true, renderLineHighlight: 'line', padding: { top: 0 } });
+  document.querySelectorAll('#modeSeg button').forEach(b => b.classList.toggle('on', (b.dataset.m === 'visual') === v));
+  drawVisual();
+}
+function drawVisual() {
+  if (vzMarks) { vzMarks.clear(); vzMarks = null; }
+  const m = editor.getModel();
+  if (!isVisual() || !m || m.getLanguageId() !== 'latex' || m.getLineCount() > 8000) return;
+  vzLine = editor.getPosition()?.lineNumber || 0;
+  const R = monaco.Range, list = [];
+  for (const k of documentMarks(m.getLinesContent(), vzLine)) {
+    if (k.kind === 'bullet') list.push({ range: new R(k.line, k.start + 1, k.line, k.start + 1), options: { before: { content: '•', inlineClassName: 'vz-bullet' } } });
+    else list.push({ range: new R(k.line, k.start + 1, k.line, k.end + 1), options: { inlineClassName: k.kind === 'hide' ? 'vz-hide' : k.cls } });
+  }
+  vzMarks = editor.createDecorationsCollection(list);
+}
+const drawVisualSoon = debounce(drawVisual, 120);
+async function setEditorMode(mode) { settings = await api('settings:set', { editorMode: mode }); applyEditorMode(); editor.focus(); }
+
 // ---------------- Commands & wiring ----------------
 const CMDS = {
   newProject, exportWord: () => exportWord(false), wordMenu: () => wordMenu(), wordToLatex: () => wordToLatex(null, null), exportWordAs: () => exportWord(true), joinSession: () => live.joinDialog(), packages: () => packagesDialog(), cloneRepo: () => cloneRepo(), openProject: openFolder, importZip: () => importZip(), dashboard: showDashboard, settings: settingsDialog, about: aboutDialog, liveSession: () => S.root ? openPanel('live') : toast('Open a project first'), toggleTheme: async () => { settings = await api('settings:set', { theme: isDark() ? 'light' : 'dark' }); applyTheme(); }, checkUpdates: () => { aboutDialog.check = true; aboutDialog(); }, guide: guideDialog,
@@ -1438,9 +1691,12 @@ const CMDS = {
   exportZip: async () => { if (!S.root) return; await saveAll(); const p = await api('project:zip', S.root); if (p) toast('Saved ' + p); },
   newFile: () => newFile(), newFolder, upload, refreshTree: () => refreshTree(),
   review: () => openPanel('review'), comments: () => openPanel('comments'), history: () => openPanel('history'), refs: () => openPanel('refs'),
+  layoutMenu, helpMenu, contact: contactDialog, shareDialog, shortcuts: shortcutsDialog, pdfWindow, focusMode: () => focusMode(),
+  layoutSplit: () => setLayout('split'), layoutEditor: () => setLayout('editor'), layoutPdf: () => setLayout('pdf'),
+  toggleVisual: () => setEditorMode(isVisual() ? 'code' : 'visual'),
   ai: () => openPanel('ai'), aiPrompt: () => $('#promptIn').focus(), aiNewProject: async () => { if (S.root) await showDashboard(); aiNewProject(); }, symbols: () => openPanel('symbols'), git: () => openPanel('git'), search: () => openPanel('search'), wordcount: wordCountDialog
 };
-const needsProject = new Set(['exportWord', 'exportWordAs', 'save', 'compile', 'stop', 'clean', 'syncForward', 'exportPdf', 'exportZip', 'review', 'comments', 'history', 'refs', 'ai', 'aiPrompt', 'symbols', 'git', 'search', 'wordcount', 'newFile', 'newFolder', 'upload']);
+const needsProject = new Set(['exportWord', 'exportWordAs', 'save', 'compile', 'stop', 'clean', 'syncForward', 'exportPdf', 'exportZip', 'review', 'comments', 'history', 'refs', 'ai', 'aiPrompt', 'layoutMenu', 'shareDialog', 'pdfWindow', 'focusMode', 'layoutSplit', 'layoutEditor', 'layoutPdf', 'toggleVisual', 'symbols', 'git', 'search', 'wordcount', 'newFile', 'newFolder', 'upload']);
 function runCmd(c) { if (needsProject.has(c) && !S.root) return toast('Open a project first'); CMDS[c] && CMDS[c](); }
 
 function wire() {
@@ -1457,7 +1713,11 @@ function wire() {
   $('#promptGo').onclick = sendPromptBar;
   $('#promptIn').onkeydown = e => { if (e.key === 'Enter') sendPromptBar(); else if (e.key === 'Escape') editor.focus(); };
   $('#modal').onclick = e => { if (e.target.id === 'modal') closeModal(); };
-  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#modal').classList.contains('hidden')) closeModal(); });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if (!$('#modal').classList.contains('hidden')) closeModal();
+    else if (document.body.classList.contains('focus')) focusMode(false);
+  });
   $('#tabs').onclick = e => { const x = e.target.dataset.x; if (x) return closeTab(x); const t = e.target.closest('.tab'); if (t) openFile(t.dataset.p); };
   $('#tabs').onauxclick = e => { const t = e.target.closest('.tab'); if (t && e.button === 1) closeTab(t.dataset.p); };
   $('#mainSel').onchange = e => setMain(e.target.value);
@@ -1493,6 +1753,10 @@ async function main() {
   applyTheme();
   monaco = await loadMonaco();
   setupLanguages(); createEditor(); buildFmtBar(); applyTheme(); wire();
+  applyEditorMode(); setLayout(settings.layout || 'split', false);
+  editor.onDidChangeModel(() => drawVisual());
+  editor.onDidChangeModelContent(() => { if (isVisual()) drawVisualSoon(); });
+  editor.onDidChangeCursorPosition(e => { if (isVisual() && e.position.lineNumber !== vzLine) drawVisualSoon(); });
   live.initLive({ S, api, monaco, editor, toast, modal, closeModal, openProject, refreshTree, allFiles, saveAll, autosave, applyCommentDecorations, refreshPanel, TEXT_EXT, settings: () => settings });
   if (!tex.builtin && !tex.system) {
     const w = $('#texWarning'); w.classList.remove('hidden');
@@ -1502,5 +1766,5 @@ async function main() {
   // Keep the opening screen up long enough to read, then fade it out.
   setTimeout(() => { const sp = $('#splash'); sp.classList.add('out'); setTimeout(() => { sp.remove(); stopSplashStars(); }, 800); }, Math.max(0, 2600 - (performance.now() - splashStart)));
 }
-window.__datex = { S, openProject, compile, openFile, openPanel, syncForward, newProject, live, buildAsk, aiBusy: () => aiBusy };
+window.__datex = { S, openProject, compile, openFile, openPanel, syncForward, newProject, live, buildAsk, aiBusy: () => aiBusy, runCmd: c => runCmd(c), editor: () => editor };
 main().catch(e => { document.body.innerHTML = '<pre style="padding:20px;color:#f88">Datex failed to start:\n' + esc(e.stack || e.message) + '</pre>'; });
