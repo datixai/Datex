@@ -1,7 +1,7 @@
 {
   "name": "datex",
   "productName": "Datex",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Datex: a professional LaTeX editor for Windows. Developed by Datix AI (datixai.com) and XactGen AI (xactgenai.com)",
   "main": "main.js",
   "author": "Datix AI & XactGen AI",
