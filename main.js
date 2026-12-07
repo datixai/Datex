@@ -334,7 +334,11 @@ handle('compile:draftable', async (root, main, only) => {
   try { const d = await makeDraft(root, main, only); if (d) await fsp.rm(path.join(root, DRAFT), { force: true }); return !!d; } catch { return false; }
 });
 
-function compile(root, main, requested, only) {
+// Matches Tectonic's output when a download failed because the internet or DNS was not reachable.
+const NET_ERR = /error sending request|tcp connect error|dns error|No such host is known|Failed to connect|Could not resolve|connection (?:reset|refused|timed out)|operation timed out/i;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function compile(root, main, requested, only, attempt = 0) {
+  const first = { main, requested, only };
   return new Promise(async resolve => {
     stopCompile(root);
     let draftOf = null;
@@ -389,13 +393,19 @@ function compile(root, main, requested, only) {
       }
       syncCache.delete(pdf);
       // A file that is not bundled could not be downloaded: say so in plain words.
-      if (engine === 'builtin' && code !== 0 && /error sending request|tcp connect error|dns error|No such host is known/i.test(output))
-        issues.unshift({ level: 'error', file: main, line: null, message: 'This document needs a package or font that is not on this PC yet, and Datex could not reach the internet to download it. Connect to the internet once and click Recompile.', detail: '' });
-      if (draftOf) {
-        await fsp.rm(path.join(root, DRAFT), { force: true }).catch(() => {});
-        for (const i of issues) if (i.file === main || i.file === './' + main) i.file = draftOf;
+      const netError = engine === 'builtin' && code !== 0 && NET_ERR.test(output);
+      if (draftOf) await fsp.rm(path.join(root, DRAFT), { force: true }).catch(() => {});
+      // A short internet or DNS drop should not stop the compile: wait and try again by itself.
+      if (netError && attempt < 2) {
+        const wait = attempt ? 10 : 3;
+        send('compile:output', `\n[Datex] Could not reach the package server. Trying again in ${wait} s...\n`);
+        await sleep(wait * 1000);
+        return resolve(await compile(root, first.main, first.requested, first.only, attempt + 1));
       }
-      resolve({ ok: code === 0, code, engine, pdf: fs.existsSync(pdf) ? pdf : null, fresh: pdfOk, issues, log, output, ms: Date.now() - t0, draft: draftOf });
+      if (netError)
+        issues.unshift({ level: 'error', file: main, line: null, message: 'This document needs a package or font that is not on this PC yet, and Datex could not reach the package server to download it (no internet, or the connection dropped). Check the connection and click Recompile. Datex also tries again by itself when the connection returns.', detail: '' });
+      if (draftOf) for (const i of issues) if (i.file === main || i.file === './' + main) i.file = draftOf;
+      resolve({ ok: code === 0, code, engine, pdf: fs.existsSync(pdf) ? pdf : null, fresh: pdfOk, issues, log, output, ms: Date.now() - t0, draft: draftOf, netError });
     });
   });
 }
@@ -798,15 +808,26 @@ async function texFetch(list, cls = 'article') {
   const notFound = [...r.out.matchAll(/File `([^']+?)\.(?:sty|cls)' not found|unable to locate file "([^"]+?)\.(?:sty|cls)"/g)].map(m => m[1] || m[2]);
   return { ok: r.code === 0, notFound, out: r.out };
 }
+// True when the package server answers: used to compile again by itself after a connection drop.
+handle('tex:online', async () => {
+  try { const r = await net.fetch('https://relay.fullyjustified.net/', { method: 'HEAD', signal: AbortSignal.timeout(6000) }); return r.status < 500; }
+  catch { return false; }
+});
 handle('tex:install', async (names) => {
   const list = [...new Set((Array.isArray(names) ? names : String(names).split(/[\s,]+/)).map(s => String(s).trim()).filter(n => /^[A-Za-z0-9-]+$/.test(n)))];
   if (!list.length) throw new Error('Enter one or more package names, for example: tikz, siunitx');
   if (!fs.existsSync(tectonicExe())) throw new Error('The built-in engine is missing. Reinstall Datex.');
   await seedTexCache();
   const failed = new Set();
-  const all = await texFetch(list);
+  let all = await texFetch(list);
+  // Retry a dropped connection twice before giving up.
+  for (let k = 0; !all.ok && NET_ERR.test(all.out) && k < 2; k++) {
+    send('tex:progress', `\nCould not reach the package server. Trying again in ${k ? 10 : 3} s...\n`);
+    await sleep(k ? 10000 : 3000);
+    all = await texFetch(list);
+  }
   if (!all.ok) {
-    if (/Failed to connect|Could not resolve|error sending request|network|dns error/i.test(all.out) && all.notFound.length) throw new Error('No internet connection. Connect to the internet once so Datex can download the packages.');
+    if (NET_ERR.test(all.out)) throw new Error('Datex could not reach the package server (no internet, or the connection dropped). Check the connection and click Try again.');
     for (const n of list) {
       send('tex:progress', `\nChecking ${n}...\n`);
       const one = await texFetch([n]);

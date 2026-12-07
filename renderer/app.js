@@ -583,8 +583,28 @@ async function compile() {
   if (r.pdf && r.fresh !== false) { try { await loadPdf(r.pdf); } catch (e) { toast('Could not show PDF: ' + e.message, true); } }
   else if (!r.pdf) { $('#pdfView').innerHTML = '<div class="pdf-empty">No PDF was produced. Open Logs to see what went wrong.</div>'; $('#logs').classList.remove('hidden'); }
   if (r.ok && r.pdf && !r.draft) api('project:config', S.root, {}).then(c => { if (c.wordAuto) exportWord(false, true); }).catch(() => {});
-  if (!r.ok) offerMissingPackages((r.log || '') + '\n' + (r.output || '') + '\n' + (r.issues || []).map(i => i.message).join('\n'), r.engine);
+  if (!r.ok && r.netError) offerWhenOnline();
+  else if (!r.ok) offerMissingPackages((r.log || '') + '\n' + (r.output || '') + '\n' + (r.issues || []).map(i => i.message).join('\n'), r.engine);
   if (compile.again) compile();
+}
+// The compile needed to download a package but the internet was not reachable (Datex already
+// retried twice). Say so plainly, and compile again by itself as soon as Windows reports the
+// connection is back, so the user does not have to install anything by hand.
+function offerWhenOnline() {
+  if (S.netWait) return;
+  const c = modal(`<h2>Internet needed once</h2>
+    <p>This document uses a package that is not on this PC yet, and Datex could not reach the package server to download it.</p>
+    <p class="muted small">Check the internet connection. Datex compiles again by itself when the connection returns, and after that the package works offline.</p>
+    <div class="modal-actions"><button class="btn" id="nwNo">Not now</button><button class="btn primary" id="nwGo">Try again</button></div>`);
+  // Windows may say "online" while DNS still fails, so also ask the package server every 15 s.
+  const poll = setInterval(async () => { if (await api('tex:online').catch(() => false)) again(); }, 15000);
+  const stop = () => { clearInterval(poll); window.removeEventListener('online', again); S.netWait = false; };
+  const again = () => { stop(); closeModal(); compile(); };
+  S.netWait = true;
+  window.addEventListener('online', again);
+  closeModal.onClose = stop;
+  c.querySelector('#nwNo').onclick = closeModal;
+  c.querySelector('#nwGo').onclick = again;
 }
 // When a compile stops because a package is missing, offer to install every package the
 // project uses in one click, then compile again with Datex TeX (which can fetch packages itself).
